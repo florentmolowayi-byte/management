@@ -7,6 +7,11 @@ import {
   requireRoles,
 } from './auth.ts';
 import { UserRole } from '../src/shared/types.ts';
+import {
+  parseFaceImageDataUrl,
+  validateSingleFaceEnrollment,
+  verifyStaffFaceWithGemini,
+} from './gemini.ts';
 
 function isNonEmptyString(val: unknown): val is string {
   return typeof val === 'string' && val.trim().length > 0;
@@ -86,7 +91,10 @@ export function registerOperationsRoutes(app: Express): void {
         SELECT a.id, a.user_id as userId, u.full_name as staffName, u.email as staffEmail,
                r.name as staffRole, a.attendance_date as attendanceDate, a.shift,
                a.check_in_time as checkInTime, a.check_out_time as checkOutTime,
-               a.status, a.notes, a.created_at as createdAt, a.updated_at as updatedAt
+               a.status, a.notes, a.verification_method as verificationMethod,
+               a.face_confidence as faceConfidence, a.check_in_photo as checkInPhoto,
+               a.check_out_photo as checkOutPhoto,
+               a.created_at as createdAt, a.updated_at as updatedAt
         FROM staff_attendance a
         JOIN users u ON u.id = a.user_id
         JOIN roles r ON r.id = u.role_id
@@ -149,13 +157,14 @@ export function registerOperationsRoutes(app: Express): void {
         if (existing) {
           db.prepare(
             `UPDATE staff_attendance
-             SET check_in_time = ?, status = 'Present', shift = ?, notes = COALESCE(?, notes), updated_at = datetime('now')
+             SET check_in_time = ?, status = 'Present', shift = ?, verification_method = 'clock',
+                 notes = COALESCE(?, notes), updated_at = datetime('now')
              WHERE id = ?`
           ).run(timeStr, chosenShift, isNonEmptyString(notes) ? notes.trim().slice(0, 300) : null, existing.id);
         } else {
           db.prepare(
-            `INSERT INTO staff_attendance (user_id, attendance_date, shift, check_in_time, status, notes, recorded_by)
-             VALUES (?, ?, ?, ?, 'Present', ?, ?)`
+            `INSERT INTO staff_attendance (user_id, attendance_date, shift, check_in_time, status, verification_method, notes, recorded_by)
+             VALUES (?, ?, ?, ?, 'Present', 'clock', ?, ?)`
           ).run(user.id, today, chosenShift, timeStr, isNonEmptyString(notes) ? notes.trim().slice(0, 300) : null, user.id);
         }
 
@@ -192,7 +201,10 @@ export function registerOperationsRoutes(app: Express): void {
           `SELECT a.id, a.user_id as userId, u.full_name as staffName, u.email as staffEmail,
                   r.name as staffRole, a.attendance_date as attendanceDate, a.shift,
                   a.check_in_time as checkInTime, a.check_out_time as checkOutTime,
-                  a.status, a.notes, a.created_at as createdAt, a.updated_at as updatedAt
+                  a.status, a.notes, a.verification_method as verificationMethod,
+                  a.face_confidence as faceConfidence, a.check_in_photo as checkInPhoto,
+                  a.check_out_photo as checkOutPhoto,
+                  a.created_at as createdAt, a.updated_at as updatedAt
            FROM staff_attendance a
            JOIN users u ON u.id = a.user_id
            JOIN roles r ON r.id = u.role_id
@@ -201,6 +213,391 @@ export function registerOperationsRoutes(app: Express): void {
         .get(user.id, today);
 
       res.json(record);
+    }
+  );
+
+  // Face ID Profiles for Attendance Camera
+  app.get(
+    '/api/attendance/face-profiles',
+    requireAuth,
+    requireRoles(UserRole.ADMIN, UserRole.DOCTOR, UserRole.RECEPTIONIST, UserRole.NURSE),
+    (req: AuthenticatedRequest, res: Response) => {
+      const user = req.authUser!;
+      const canManageAll = user.role === UserRole.ADMIN || user.role === UserRole.RECEPTIONIST;
+
+      let sql = `
+        SELECT fp.user_id as userId, u.full_name as staffName, r.name as staffRole,
+               fp.photo_data_url as photoDataUrl, fp.enrolled_at as enrolledAt,
+               fp.updated_at as updatedAt
+        FROM staff_face_profiles fp
+        JOIN users u ON u.id = fp.user_id
+        JOIN roles r ON r.id = u.role_id
+      `;
+      const params: number[] = [];
+      if (!canManageAll) {
+        sql += ' WHERE fp.user_id = ?';
+        params.push(user.id);
+      }
+      sql += ' ORDER BY u.full_name ASC';
+      res.json(db.prepare(sql).all(...params));
+    }
+  );
+
+  app.post(
+    '/api/attendance/face-enroll',
+    requireAuth,
+    requireRoles(UserRole.ADMIN, UserRole.DOCTOR, UserRole.RECEPTIONIST, UserRole.NURSE),
+    async (req: AuthenticatedRequest, res: Response) => {
+      const user = req.authUser!;
+      const canManageAll = user.role === UserRole.ADMIN || user.role === UserRole.RECEPTIONIST;
+      const { targetUserId, photoDataUrl } = req.body as {
+        targetUserId?: unknown;
+        photoDataUrl?: unknown;
+      };
+
+      const resolvedUserId =
+        targetUserId !== undefined && targetUserId !== null && targetUserId !== ''
+          ? Number(targetUserId)
+          : user.id;
+
+      if (!Number.isInteger(resolvedUserId) || resolvedUserId <= 0) {
+        res.status(400).json({ error: 'Invalid staff member selected.' });
+        return;
+      }
+
+      if (!canManageAll && resolvedUserId !== user.id) {
+        res.status(403).json({ error: 'You may only enroll your own face profile.' });
+        return;
+      }
+
+      const staffRow = db
+        .prepare(
+          `SELECT u.id, u.full_name as fullName, r.name as role
+           FROM users u
+           JOIN roles r ON r.id = u.role_id
+           WHERE u.id = ? AND u.is_active = 1 AND r.name != 'patient'`
+        )
+        .get(resolvedUserId) as { id: number; fullName: string; role: string } | undefined;
+
+      if (!staffRow) {
+        res.status(404).json({ error: 'Active staff member not found.' });
+        return;
+      }
+
+      try {
+        parseFaceImageDataUrl(photoDataUrl);
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid photo.' });
+        return;
+      }
+
+      try {
+        const check = await validateSingleFaceEnrollment(String(photoDataUrl).trim());
+        if (!check.valid) {
+          res.status(422).json({
+            error:
+              check.faceCount > 1
+                ? 'Multiple faces detected. Please capture a photo with only one staff member in frame.'
+                : check.qualityNote,
+          });
+          return;
+        }
+      } catch (err) {
+        res.status(503).json({
+          error: err instanceof Error ? err.message : 'Face quality check failed. Please try again.',
+        });
+        return;
+      }
+
+      const cleanPhoto = String(photoDataUrl).trim();
+      db.prepare(
+        `INSERT INTO staff_face_profiles (user_id, photo_data_url, enrolled_by, enrolled_at, updated_at)
+         VALUES (?, ?, ?, datetime('now'), datetime('now'))
+         ON CONFLICT(user_id) DO UPDATE SET
+           photo_data_url = excluded.photo_data_url,
+           enrolled_by = excluded.enrolled_by,
+           updated_at = datetime('now')`
+      ).run(resolvedUserId, cleanPhoto, user.id);
+
+      logAudit({
+        user,
+        action: 'FACE_PROFILE_ENROLLED',
+        resourceType: 'staff_face_profiles',
+        resourceId: resolvedUserId,
+        details: `Enrolled Face ID reference photo for ${staffRow.fullName}.`,
+        ipAddress: req.ip,
+      });
+
+      const saved = db
+        .prepare(
+          `SELECT fp.user_id as userId, u.full_name as staffName, r.name as staffRole,
+                  fp.photo_data_url as photoDataUrl, fp.enrolled_at as enrolledAt,
+                  fp.updated_at as updatedAt
+           FROM staff_face_profiles fp
+           JOIN users u ON u.id = fp.user_id
+           JOIN roles r ON r.id = u.role_id
+           WHERE fp.user_id = ?`
+        )
+        .get(resolvedUserId);
+
+      res.status(201).json(saved);
+    }
+  );
+
+  app.delete(
+    '/api/attendance/face-enroll/:userId',
+    requireAuth,
+    requireRoles(UserRole.ADMIN, UserRole.DOCTOR, UserRole.RECEPTIONIST, UserRole.NURSE),
+    (req: AuthenticatedRequest, res: Response) => {
+      const user = req.authUser!;
+      const targetUserId = Number(req.params.userId);
+      if (!Number.isInteger(targetUserId) || targetUserId <= 0) {
+        res.status(400).json({ error: 'Invalid user ID.' });
+        return;
+      }
+      if (user.role !== UserRole.ADMIN && targetUserId !== user.id) {
+        res.status(403).json({ error: 'Only administrators or the staff member may remove this face profile.' });
+        return;
+      }
+
+      const result = db.prepare('DELETE FROM staff_face_profiles WHERE user_id = ?').run(targetUserId);
+      if (result.changes === 0) {
+        res.status(404).json({ error: 'Face profile not found.' });
+        return;
+      }
+
+      logAudit({
+        user,
+        action: 'FACE_PROFILE_REMOVED',
+        resourceType: 'staff_face_profiles',
+        resourceId: targetUserId,
+        details: `Removed Face ID profile for user ID ${targetUserId}.`,
+        ipAddress: req.ip,
+      });
+
+      res.json({ deleted: true, userId: targetUserId });
+    }
+  );
+
+  app.post(
+    '/api/attendance/face-clock',
+    requireAuth,
+    requireRoles(UserRole.ADMIN, UserRole.DOCTOR, UserRole.RECEPTIONIST, UserRole.NURSE),
+    async (req: AuthenticatedRequest, res: Response) => {
+      const user = req.authUser!;
+      const canManageAll = user.role === UserRole.ADMIN || user.role === UserRole.RECEPTIONIST;
+      const { action, targetUserId, photoDataUrl, shift, notes } = req.body as {
+        action?: unknown;
+        targetUserId?: unknown;
+        photoDataUrl?: unknown;
+        shift?: unknown;
+        notes?: unknown;
+      };
+
+      if (action !== 'in' && action !== 'out') {
+        res.status(400).json({ error: 'Clock action must be "in" or "out".' });
+        return;
+      }
+
+      const resolvedUserId =
+        targetUserId !== undefined && targetUserId !== null && targetUserId !== ''
+          ? Number(targetUserId)
+          : user.id;
+
+      if (!Number.isInteger(resolvedUserId) || resolvedUserId <= 0) {
+        res.status(400).json({ error: 'Invalid staff member selected.' });
+        return;
+      }
+
+      if (!canManageAll && resolvedUserId !== user.id) {
+        res.status(403).json({ error: 'You may only record face attendance for your own account.' });
+        return;
+      }
+
+      try {
+        parseFaceImageDataUrl(photoDataUrl);
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid photo.' });
+        return;
+      }
+
+      const staffRow = db
+        .prepare(
+          `SELECT u.id, u.full_name as fullName, r.name as role
+           FROM users u
+           JOIN roles r ON r.id = u.role_id
+           WHERE u.id = ? AND u.is_active = 1 AND r.name != 'patient'`
+        )
+        .get(resolvedUserId) as { id: number; fullName: string; role: string } | undefined;
+
+      if (!staffRow) {
+        res.status(404).json({ error: 'Active staff member not found.' });
+        return;
+      }
+
+      const profile = db
+        .prepare('SELECT photo_data_url as photoDataUrl FROM staff_face_profiles WHERE user_id = ?')
+        .get(resolvedUserId) as { photoDataUrl: string } | undefined;
+
+      if (!profile) {
+        res.status(409).json({
+          error: `${staffRow.fullName} does not have an enrolled Face ID yet. Switch to the Enroll Face ID tab first.`,
+        });
+        return;
+      }
+
+      const now = new Date();
+      const today = now.toISOString().slice(0, 10);
+      const timeStr = now.toTimeString().slice(0, 5);
+
+      const existing = db
+        .prepare(
+          'SELECT id, check_in_time, check_out_time FROM staff_attendance WHERE user_id = ? AND attendance_date = ?'
+        )
+        .get(resolvedUserId, today) as
+        | { id: number; check_in_time: string | null; check_out_time: string | null }
+        | undefined;
+
+      if (action === 'in' && existing?.check_in_time) {
+        res.status(409).json({
+          error: `${staffRow.fullName} already clocked in today at ${existing.check_in_time}.`,
+        });
+        return;
+      }
+      if (action === 'out' && (!existing || !existing.check_in_time)) {
+        res.status(409).json({
+          error: `${staffRow.fullName} must clock in before clocking out.`,
+        });
+        return;
+      }
+
+      const cleanCapture = String(photoDataUrl).trim();
+      let verification;
+      try {
+        verification = await verifyStaffFaceWithGemini(
+          profile.photoDataUrl,
+          cleanCapture,
+          staffRow.fullName
+        );
+      } catch (err) {
+        res.status(503).json({
+          error: err instanceof Error ? err.message : 'Face verification service unavailable.',
+        });
+        return;
+      }
+
+      if (!verification.faceDetected) {
+        res.status(422).json({
+          error: verification.reason || 'No clear face detected in the camera snapshot.',
+          verification,
+        });
+        return;
+      }
+
+      if (!verification.matched) {
+        logAudit({
+          user,
+          action: 'ATTENDANCE_FACE_REJECTED',
+          resourceType: 'staff_attendance',
+          resourceId: resolvedUserId,
+          details: `Face ${action} rejected for ${staffRow.fullName} (${verification.confidence}% confidence): ${verification.reason}`,
+          ipAddress: req.ip,
+        });
+        res.status(403).json({
+          error: `Face verification failed (${verification.confidence}% match). ${verification.reason}`,
+          verification,
+        });
+        return;
+      }
+
+      const noteText = isNonEmptyString(notes)
+        ? notes.trim().slice(0, 260)
+        : `Face camera verified (${verification.confidence}%)`;
+
+      if (action === 'in') {
+        const defaultShift =
+          staffRow.role === UserRole.NURSE ? 'Day (07:00–15:00)' : 'Day (08:30–17:00)';
+        const chosenShift = isNonEmptyString(shift) ? shift.trim().slice(0, 60) : defaultShift;
+
+        if (existing) {
+          db.prepare(
+            `UPDATE staff_attendance
+             SET check_in_time = ?, status = 'Present', shift = ?,
+                 verification_method = 'face_camera', face_confidence = ?,
+                 check_in_photo = ?, notes = ?, recorded_by = ?, updated_at = datetime('now')
+             WHERE id = ?`
+          ).run(
+            timeStr,
+            chosenShift,
+            verification.confidence,
+            cleanCapture,
+            noteText,
+            user.id,
+            existing.id
+          );
+        } else {
+          db.prepare(
+            `INSERT INTO staff_attendance (
+               user_id, attendance_date, shift, check_in_time, status,
+               verification_method, face_confidence, check_in_photo, notes, recorded_by
+             ) VALUES (?, ?, ?, ?, 'Present', 'face_camera', ?, ?, ?, ?)`
+          ).run(
+            resolvedUserId,
+            today,
+            chosenShift,
+            timeStr,
+            verification.confidence,
+            cleanCapture,
+            noteText,
+            user.id
+          );
+        }
+
+        logAudit({
+          user,
+          action: 'ATTENDANCE_FACE_CLOCK_IN',
+          resourceType: 'staff_attendance',
+          resourceId: resolvedUserId,
+          details: `${staffRow.fullName} clocked in via Face Camera at ${timeStr} (${verification.confidence}% confidence).`,
+          ipAddress: req.ip,
+        });
+      } else {
+        db.prepare(
+          `UPDATE staff_attendance
+           SET check_out_time = ?, verification_method = 'face_camera',
+               face_confidence = COALESCE(?, face_confidence),
+               check_out_photo = ?, notes = COALESCE(notes, ?),
+               updated_at = datetime('now')
+           WHERE id = ?`
+        ).run(timeStr, verification.confidence, cleanCapture, noteText, existing!.id);
+
+        logAudit({
+          user,
+          action: 'ATTENDANCE_FACE_CLOCK_OUT',
+          resourceType: 'staff_attendance',
+          resourceId: existing!.id,
+          details: `${staffRow.fullName} clocked out via Face Camera at ${timeStr} (${verification.confidence}% confidence).`,
+          ipAddress: req.ip,
+        });
+      }
+
+      const record = db
+        .prepare(
+          `SELECT a.id, a.user_id as userId, u.full_name as staffName, u.email as staffEmail,
+                  r.name as staffRole, a.attendance_date as attendanceDate, a.shift,
+                  a.check_in_time as checkInTime, a.check_out_time as checkOutTime,
+                  a.status, a.notes, a.verification_method as verificationMethod,
+                  a.face_confidence as faceConfidence, a.check_in_photo as checkInPhoto,
+                  a.check_out_photo as checkOutPhoto,
+                  a.created_at as createdAt, a.updated_at as updatedAt
+           FROM staff_attendance a
+           JOIN users u ON u.id = a.user_id
+           JOIN roles r ON r.id = u.role_id
+           WHERE a.user_id = ? AND a.attendance_date = ?`
+        )
+        .get(resolvedUserId, today);
+
+      res.json({ record, verification });
     }
   );
 

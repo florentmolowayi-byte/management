@@ -282,10 +282,22 @@ export function initializeDatabase(): void {
       check_out_time TEXT,
       status TEXT NOT NULL DEFAULT 'Present',
       notes TEXT,
+      verification_method TEXT NOT NULL DEFAULT 'manual',
+      face_confidence INTEGER,
+      check_in_photo TEXT,
+      check_out_photo TEXT,
       recorded_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       updated_at TEXT NOT NULL DEFAULT (datetime('now')),
       UNIQUE(user_id, attendance_date)
+    );
+
+    CREATE TABLE IF NOT EXISTS staff_face_profiles (
+      user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      photo_data_url TEXT NOT NULL,
+      enrolled_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      enrolled_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
     CREATE TABLE IF NOT EXISTS lab_orders (
@@ -348,6 +360,7 @@ export function initializeDatabase(): void {
 
   migratePharmacySchema();
   migrateAutomationSchema();
+  migrateAttendanceFaceSchema();
   db.prepare(
     "UPDATE system_settings SET value = ?, updated_at = datetime('now') WHERE key = 'hospitalName' AND value = ?"
   ).run('NEAR EAST HOSPİTOL', 'Meridian Care Medical Center');
@@ -355,6 +368,23 @@ export function initializeDatabase(): void {
   migrateNursesSchema();
   seedOperationsData();
   seedSampleAppointmentMessage();
+}
+
+function migrateAttendanceFaceSchema(): void {
+  const cols = db.prepare('PRAGMA table_info(staff_attendance)').all() as Array<{ name: string }>;
+  const existing = new Set(cols.map((c) => c.name));
+  if (!existing.has('verification_method')) {
+    db.exec("ALTER TABLE staff_attendance ADD COLUMN verification_method TEXT NOT NULL DEFAULT 'manual';");
+  }
+  if (!existing.has('face_confidence')) {
+    db.exec('ALTER TABLE staff_attendance ADD COLUMN face_confidence INTEGER;');
+  }
+  if (!existing.has('check_in_photo')) {
+    db.exec('ALTER TABLE staff_attendance ADD COLUMN check_in_photo TEXT;');
+  }
+  if (!existing.has('check_out_photo')) {
+    db.exec('ALTER TABLE staff_attendance ADD COLUMN check_out_photo TEXT;');
+  }
 }
 
 function seedOperationsData(): void {

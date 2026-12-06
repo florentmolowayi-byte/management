@@ -223,3 +223,161 @@ export async function generateAppointmentAiReply(ctx: AppointmentAiContext): Pro
 
   throw new Error(formatFriendlyGeminiError(lastError));
 }
+
+const DATA_URL_IMAGE_RE = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/;
+const MAX_FACE_IMAGE_BYTES = 1_500_000; // ~1.5 MB decoded ceiling
+
+export function parseFaceImageDataUrl(dataUrl: unknown): { mimeType: string; base64: string } {
+  if (typeof dataUrl !== 'string') {
+    throw new Error('A captured camera photo is required.');
+  }
+  const trimmed = dataUrl.trim();
+  const match = DATA_URL_IMAGE_RE.exec(trimmed);
+  if (!match) {
+    throw new Error('Invalid image format. Please capture a JPEG, PNG, or WebP photo.');
+  }
+  const mimeType = match[1];
+  const base64 = match[2];
+  const estimatedBytes = Math.floor((base64.length * 3) / 4);
+  if (estimatedBytes < 1000) {
+    throw new Error('Captured photo appears blank or corrupted. Please try again.');
+  }
+  if (estimatedBytes > MAX_FACE_IMAGE_BYTES) {
+    throw new Error('Image is too large. Please capture a standard webcam snapshot (under 1.5 MB).');
+  }
+  return { mimeType, base64 };
+}
+
+export interface FaceEnrollmentCheckResult {
+  valid: boolean;
+  faceCount: number;
+  qualityNote: string;
+}
+
+export async function validateSingleFaceEnrollment(
+  photoDataUrl: string
+): Promise<FaceEnrollmentCheckResult> {
+  const { mimeType, base64 } = parseFaceImageDataUrl(photoDataUrl);
+  const ai = getGeminiClient();
+
+  try {
+    const response = await ai.models.generateContent({
+      model: MODEL_NAME,
+      contents: [
+        {
+          inlineData: {
+            mimeType,
+            data: base64,
+          },
+        },
+        {
+          text:
+            'Inspect this staff face enrollment photo for a hospital attendance kiosk. ' +
+            'Determine whether there is a single, clearly visible, unobstructed human face suitable as a reference photo. ' +
+            'Return strict JSON with keys: valid (boolean), faceCount (integer), qualityNote (short 1-sentence reason).',
+        },
+      ],
+      config: {
+        responseMimeType: 'application/json',
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      },
+    });
+
+    const raw = response.text?.trim();
+    if (!raw) {
+      throw new Error('Empty verification response.');
+    }
+    const parsed = JSON.parse(raw) as Partial<FaceEnrollmentCheckResult>;
+    const faceCount = typeof parsed.faceCount === 'number' ? parsed.faceCount : parsed.valid ? 1 : 0;
+    const valid = Boolean(parsed.valid) && faceCount === 1;
+    const qualityNote =
+      typeof parsed.qualityNote === 'string' && parsed.qualityNote.trim()
+        ? parsed.qualityNote.trim()
+        : valid
+          ? 'Clear single face detected.'
+          : 'Please position one clear, well-lit face inside the camera guide.';
+    return { valid, faceCount, qualityNote };
+  } catch (err) {
+    throw new Error(formatFriendlyGeminiError(err));
+  }
+}
+
+export interface FaceVerificationResult {
+  faceDetected: boolean;
+  matched: boolean;
+  confidence: number;
+  reason: string;
+}
+
+export async function verifyStaffFaceWithGemini(
+  referenceDataUrl: string,
+  captureDataUrl: string,
+  staffName: string
+): Promise<FaceVerificationResult> {
+  const ref = parseFaceImageDataUrl(referenceDataUrl);
+  const cap = parseFaceImageDataUrl(captureDataUrl);
+  const ai = getGeminiClient();
+
+  try {
+    const response = await ai.models.generateContent({
+      model: MODEL_NAME,
+      contents: [
+        {
+          text: `Image 1 is the enrolled hospital reference portrait for staff member "${staffName}".`,
+        },
+        {
+          inlineData: {
+            mimeType: ref.mimeType,
+            data: ref.base64,
+          },
+        },
+        {
+          text: 'Image 2 is the live attendance camera snapshot just taken.',
+        },
+        {
+          inlineData: {
+            mimeType: cap.mimeType,
+            data: cap.base64,
+          },
+        },
+        {
+          text:
+            'Compare the human face in Image 2 against the enrolled reference portrait in Image 1 for hospital shift attendance. ' +
+            'Account for normal differences in lighting, slight angle, glasses, or expression, while rejecting clearly different people, blank frames, covered faces, or missing faces. ' +
+            'Return strict JSON with keys: ' +
+            'faceDetected (boolean — true if a real human face is visible in Image 2), ' +
+            'matched (boolean — true ONLY if Image 2 appears to be the same person as Image 1), ' +
+            'confidence (integer 0 to 100 — match confidence score; 0 if no face or clearly different person), ' +
+            'reason (short 1-sentence plain-language explanation).',
+        },
+      ],
+      config: {
+        responseMimeType: 'application/json',
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      },
+    });
+
+    const raw = response.text?.trim();
+    if (!raw) {
+      throw new Error('Empty verification response.');
+    }
+    const parsed = JSON.parse(raw) as Partial<FaceVerificationResult>;
+    const faceDetected = Boolean(parsed.faceDetected);
+    const confidenceRaw = typeof parsed.confidence === 'number' ? Math.round(parsed.confidence) : 0;
+    const confidence = Math.max(0, Math.min(100, confidenceRaw));
+    const matched = faceDetected && Boolean(parsed.matched) && confidence >= 70;
+    const reason =
+      typeof parsed.reason === 'string' && parsed.reason.trim()
+        ? parsed.reason.trim()
+        : matched
+          ? 'Face matched enrolled staff profile.'
+          : faceDetected
+            ? 'Captured face did not match the enrolled profile.'
+            : 'No clear face detected in the camera snapshot.';
+
+    return { faceDetected, matched, confidence, reason };
+  } catch (err) {
+    throw new Error(formatFriendlyGeminiError(err));
+  }
+}
+

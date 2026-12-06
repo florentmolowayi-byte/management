@@ -1,7 +1,14 @@
 import React, { useEffect, useState } from 'react';
-import { Clock, Edit2, LogIn, LogOut, Plus, Search, X } from 'lucide-react';
+import { Camera, Clock, Edit2, LogIn, LogOut, Plus, ScanFace, Search, X } from 'lucide-react';
 import { api } from '../lib/api.ts';
-import { AttendanceRecord, AuthUser, StaffOption, UserRole } from '../shared/types.ts';
+import {
+  AttendanceRecord,
+  AuthUser,
+  StaffFaceProfile,
+  StaffOption,
+  UserRole,
+} from '../shared/types.ts';
+import { FaceAttendanceModal } from './FaceAttendanceModal.tsx';
 import { StatusText } from './StatusText.tsx';
 
 interface AttendanceModuleProps {
@@ -20,6 +27,7 @@ const SHIFTS = [
 export function AttendanceModule({ user }: AttendanceModuleProps) {
   const [records, setRecords] = useState<AttendanceRecord[]>([]);
   const [staffOptions, setStaffOptions] = useState<StaffOption[]>([]);
+  const [faceProfiles, setFaceProfiles] = useState<StaffFaceProfile[]>([]);
   const [dateFilter, setDateFilter] = useState<string>('');
   const [statusFilter, setStatusFilter] = useState<string>('All');
   const [search, setSearch] = useState('');
@@ -29,6 +37,8 @@ export function AttendanceModule({ user }: AttendanceModuleProps) {
   const [notice, setNotice] = useState<string | null>(null);
 
   const [showModal, setShowModal] = useState(false);
+  const [faceModalMode, setFaceModalMode] = useState<'clock' | 'enroll' | null>(null);
+  const [photoPreviewRecord, setPhotoPreviewRecord] = useState<AttendanceRecord | null>(null);
   const [editingRecord, setEditingRecord] = useState<AttendanceRecord | null>(null);
   const [saving, setSaving] = useState(false);
   const [modalError, setModalError] = useState<string | null>(null);
@@ -49,14 +59,16 @@ export function AttendanceModule({ user }: AttendanceModuleProps) {
   async function loadAll() {
     setLoading(true);
     try {
-      const [attData, staffData] = await Promise.all([
+      const [attData, staffData, profileData] = await Promise.all([
         api.get<AttendanceRecord[]>('/api/attendance'),
         canManageAll
           ? api.get<StaffOption[]>('/api/attendance/staff')
           : Promise.resolve([] as StaffOption[]),
+        api.get<StaffFaceProfile[]>('/api/attendance/face-profiles'),
       ]);
       setRecords(attData);
       setStaffOptions(staffData);
+      setFaceProfiles(profileData);
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load attendance records.');
@@ -72,6 +84,7 @@ export function AttendanceModule({ user }: AttendanceModuleProps) {
   const myTodayRecord = records.find(
     (r) => r.userId === user.id && r.attendanceDate === today
   );
+  const myFaceEnrolled = faceProfiles.some((fp) => fp.userId === user.id);
 
   async function handleClock(action: 'in' | 'out') {
     setError(null);
@@ -216,9 +229,34 @@ export function AttendanceModule({ user }: AttendanceModuleProps) {
                 'You have not clocked in yet for today.'
               )}
             </p>
+            <div className="mt-1 flex items-center gap-2 text-[11px]">
+              <span className={myFaceEnrolled ? 'text-teal-700 font-medium' : 'text-slate-500'}>
+                {myFaceEnrolled ? 'Face ID enrolled' : 'Face ID not enrolled'}
+              </span>
+              <span className="text-slate-300">·</span>
+              <button
+                type="button"
+                onClick={() => setFaceModalMode('enroll')}
+                className="font-medium text-sky-700 hover:underline"
+              >
+                {myFaceEnrolled
+                  ? canManageAll
+                    ? `Manage Face IDs (${faceProfiles.length})`
+                    : 'Update Face ID'
+                  : 'Enroll Face ID'}
+              </button>
+            </div>
           </div>
         </div>
-        <div className="flex items-center gap-2.5 shrink-0">
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => setFaceModalMode(myFaceEnrolled || canManageAll ? 'clock' : 'enroll')}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-sky-800 bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded-lg whitespace-nowrap"
+          >
+            <ScanFace className="w-4 h-4" />
+            <span>Face Camera</span>
+          </button>
           {!myTodayRecord?.checkInTime && (
             <button
               type="button"
@@ -362,6 +400,7 @@ export function AttendanceModule({ user }: AttendanceModuleProps) {
                   <th className="py-3 px-4">Shift</th>
                   <th className="py-3 px-4">Check In / Out</th>
                   <th className="py-3 px-4">Hours</th>
+                  <th className="py-3 px-4">Method</th>
                   <th className="py-3 px-4">Status</th>
                   <th className="py-3 px-4">Notes</th>
                   {canManageAll && <th className="py-3 px-4 text-right">Actions</th>}
@@ -385,6 +424,34 @@ export function AttendanceModule({ user }: AttendanceModuleProps) {
                     </td>
                     <td className="py-3.5 px-4 text-xs font-mono text-slate-600 tabular-nums whitespace-nowrap">
                       {formatDuration(rec.checkInTime, rec.checkOutTime)}
+                    </td>
+                    <td className="py-3.5 px-4 text-xs whitespace-nowrap">
+                      {rec.verificationMethod === 'face_camera' ? (
+                        rec.checkInPhoto || rec.checkOutPhoto ? (
+                          <button
+                            type="button"
+                            onClick={() => setPhotoPreviewRecord(rec)}
+                            className="inline-flex items-center gap-1 font-medium text-teal-700 hover:underline"
+                          >
+                            <Camera className="w-3.5 h-3.5" />
+                            <span>
+                              Face ID
+                              {typeof rec.faceConfidence === 'number'
+                                ? ` (${rec.faceConfidence}%)`
+                                : ''}
+                            </span>
+                          </button>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 font-medium text-teal-700">
+                            <Camera className="w-3.5 h-3.5" />
+                            <span>Face ID</span>
+                          </span>
+                        )
+                      ) : rec.verificationMethod === 'clock' ? (
+                        <span className="text-slate-600">Quick Clock</span>
+                      ) : (
+                        <span className="text-slate-500">Manual</span>
+                      )}
                     </td>
                     <td className="py-3.5 px-4">
                       <StatusText status={rec.status} />
@@ -541,6 +608,91 @@ export function AttendanceModule({ user }: AttendanceModuleProps) {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+      {/* Face Camera Attendance Modal */}
+      {faceModalMode && (
+        <FaceAttendanceModal
+          user={user}
+          canManageAll={canManageAll}
+          staffOptions={staffOptions}
+          faceProfiles={faceProfiles}
+          shifts={SHIFTS}
+          defaultAction={myTodayRecord?.checkInTime && !myTodayRecord.checkOutTime ? 'out' : 'in'}
+          initialMode={faceModalMode}
+          onClose={() => setFaceModalMode(null)}
+          onSuccess={async (message) => {
+            setNotice(message);
+            setError(null);
+            await loadAll();
+          }}
+          onProfilesChanged={async () => {
+            await loadAll();
+          }}
+        />
+      )}
+
+      {/* Face Capture Snapshot Viewer */}
+      {photoPreviewRecord && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-2xl max-w-lg w-full p-6">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">
+                  Face Verification Capture · {photoPreviewRecord.staffName}
+                </h3>
+                <p className="text-xs text-slate-500 font-mono">
+                  {photoPreviewRecord.attendanceDate}
+                  {typeof photoPreviewRecord.faceConfidence === 'number'
+                    ? ` · ${photoPreviewRecord.faceConfidence}% match`
+                    : ''}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPhotoPreviewRecord(null)}
+                className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg"
+                aria-label="Close"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-4">
+              {photoPreviewRecord.checkInPhoto && (
+                <div>
+                  <p className="text-xs font-medium text-slate-700 mb-1.5">
+                    Clock-In ({photoPreviewRecord.checkInTime || '—'})
+                  </p>
+                  <img
+                    src={photoPreviewRecord.checkInPhoto}
+                    alt="Clock-in capture"
+                    className="w-full aspect-[4/3] object-cover rounded-lg border border-slate-200"
+                  />
+                </div>
+              )}
+              {photoPreviewRecord.checkOutPhoto && (
+                <div>
+                  <p className="text-xs font-medium text-slate-700 mb-1.5">
+                    Clock-Out ({photoPreviewRecord.checkOutTime || '—'})
+                  </p>
+                  <img
+                    src={photoPreviewRecord.checkOutPhoto}
+                    alt="Clock-out capture"
+                    className="w-full aspect-[4/3] object-cover rounded-lg border border-slate-200"
+                  />
+                </div>
+              )}
+            </div>
+            <div className="mt-5 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setPhotoPreviewRecord(null)}
+                className="px-4 py-2 text-sm font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg"
+              >
+                Close
+              </button>
+            </div>
           </div>
         </div>
       )}

@@ -373,7 +373,20 @@ export interface AttendanceRecord {
   checkOutTime: string | null;
   status: string;
   notes: string | null;
+  verificationMethod?: string;
+  faceConfidence?: number | null;
+  checkInPhoto?: string | null;
+  checkOutPhoto?: string | null;
   createdAt: string;
+  updatedAt: string;
+}
+
+export interface StaffFaceProfile {
+  userId: number;
+  staffName: string;
+  staffRole: string;
+  photoDataUrl: string;
+  enrolledAt: string;
   updatedAt: string;
 }
 
