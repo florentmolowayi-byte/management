@@ -1,0 +1,6 @@
+{
+  "name": "Meridian Care",
+  "description": "Hospital management platform for administrators, doctors, receptionists, nurses, and patients with role-based access, scheduling, EMR, and billing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
